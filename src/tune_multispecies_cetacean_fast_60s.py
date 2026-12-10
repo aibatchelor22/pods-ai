@@ -116,6 +116,11 @@ def load_manifest(path: Path) -> pd.DataFrame:
     if invalid.any():
         raise ValueError(f"Unsupported categories: {sorted(frame.loc[invalid, 'Category'].astype(str).unique())}")
     frame = frame.reset_index(drop=True)
+    # Builder-generated manifests already contain a sample_id column. Always
+    # regenerate it after filtering/resetting so IDs are unique, contiguous,
+    # and safe for cache grouping and cross-validation.
+    if "sample_id" in frame.columns:
+        frame = frame.drop(columns=["sample_id"])
     frame.insert(0, "sample_id", range(len(frame)))
     if frame.empty:
         raise ValueError("Validation manifest is empty")
