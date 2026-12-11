@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build a leakage-safe, balanced 60-second validation set.
 
-The input annotations and extraction plan must come from the already-created
-multispecies dataset plan.  Only rows assigned to ``validation`` are eligible.
+The input annotations, extraction plan, and background plan must come from the
+already-created multispecies dataset plan. Only rows assigned to ``validation``
+are eligible.
 Real continuous audio is extracted from the original public GCS recordings;
 independent three-second examples are never concatenated.
 
@@ -15,8 +16,11 @@ evaluation scripts:
 * ``other/background``: Abiotic or UndBio annotations with no overlapping
   whale annotation in the selected 60-second interval
 
-Candidate whale intervals containing a different whale category are rejected.
-Multiple annotations of the same category in one interval are allowed.
+By default, every eligible Orcasound validation recording is included once for
+resident and background. Other providers are sampled only to supply humpback
+and transient examples. Candidate whale intervals containing a different whale
+category are rejected. Multiple annotations of the same category in one
+interval are allowed, but cannot create duplicate full-recording clips.
 """
 
 from __future__ import annotations
@@ -210,6 +214,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--annotations-csv", type=Path, required=True)
     parser.add_argument("--extraction-plan-csv", type=Path, required=True)
     parser.add_argument(
+        "--background-plan-csv",
+        type=Path,
+        help=(
+            "Background plan from the same dataset plan. If omitted, the script "
+            "looks beside --extraction-plan-csv."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("/kaggle/working/multispecies_cetacean_60s_validation"),
@@ -223,6 +235,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--minimum-start-spacing-sec", type=float, default=60.0)
     parser.add_argument("--max-clips-per-recording", type=int, default=2)
     parser.add_argument("--max-clips-per-provider-class", type=int, default=0)
+    parser.add_argument("--primary-provider", default="OrcaSound")
     parser.add_argument("--seed", type=int, default=401)
     parser.add_argument("--plan-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
@@ -318,6 +331,57 @@ def proposed_candidates(frame: pd.DataFrame, args: argparse.Namespace) -> pd.Dat
                 "extraction_mode": clean(row.get("extraction_mode")),
                 "source_label": clean(row.get("model_source_label")),
                 "ecotype": clean(row.get("clean_ecotype")),
+                "candidate_kind": "annotated",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def background_candidates(
+    background_plan: pd.DataFrame,
+    args: argparse.Namespace,
+) -> pd.DataFrame:
+    required = {
+        "source_recording_id", "Provider", "Dataset", "Soundfile", "split",
+        "gcs_path",
+    }
+    missing = required - set(background_plan.columns)
+    if missing:
+        raise ValueError(f"Background plan is missing columns: {sorted(missing)}")
+    selected = background_plan.loc[
+        background_plan["split"].fillna("").astype(str).str.casefold().eq(args.split.casefold())
+        & background_plan["Provider"].fillna("").astype(str).str.casefold().eq(args.primary_provider.casefold())
+    ].drop_duplicates("source_recording_id", keep="first")
+    rows: list[dict[str, Any]] = []
+    for _, row in selected.iterrows():
+        recording = clean(row.get("source_recording_id"))
+        gcs_path = clean(row.get("gcs_path"))
+        if not recording or not gcs_path:
+            continue
+        candidate_id = "bkg_" + hashlib.sha256(recording.encode("utf-8")).hexdigest()[:16]
+        rows.append(
+            {
+                "candidate_id": candidate_id,
+                "Category": "other/background",
+                "Provider": clean(row.get("Provider")),
+                "Dataset": clean(row.get("Dataset")),
+                "Soundfile": clean(row.get("Soundfile")),
+                "source_recording_id": recording,
+                "annotation_id": "",
+                "annotation_begin_sec": "",
+                "annotation_end_sec": "",
+                "event_anchor_sec": args.clip_seconds / 2.0,
+                "event_offset_requested_sec": args.clip_seconds / 2.0,
+                "clip_start_requested_sec": 0.0,
+                "clip_duration_sec": args.clip_seconds,
+                "gcs_path": gcs_path,
+                "source_size_bytes": row.get("source_size_bytes", ""),
+                "extraction_mode": clean(row.get("extraction_mode")),
+                "source_label": "Abiotic",
+                "ecotype": "",
+                "candidate_kind": "background_plan",
+                "background_policy": clean(row.get("background_policy")),
+                "negative_subtype": clean(row.get("negative_subtype")),
             }
         )
     return pd.DataFrame(rows)
@@ -328,13 +392,44 @@ def balanced_select(candidates: pd.DataFrame, args: argparse.Namespace) -> pd.Da
     selected_rows: list[dict[str, Any]] = []
     recording_counts: Counter[str] = Counter()
     starts: dict[str, list[float]] = defaultdict(list)
-    for label in OUTPUT_LABELS:
-        available = candidates.loc[candidates["Category"].eq(label)].to_dict("records")
+
+    # The deployment domain is the priority. Include each eligible primary-
+    # provider source recording exactly once, regardless of the class target.
+    primary = candidates.loc[
+        candidates["Provider"].fillna("").astype(str).str.casefold().eq(
+            args.primary_provider.casefold()
+        )
+    ].copy()
+    for (label, recording), group in primary.groupby(
+        ["Category", "source_recording_id"], sort=True
+    ):
+        records = group.to_dict("records")
+        records.sort(
+            key=lambda row: hashlib.sha256(
+                f"{args.seed}|{row['candidate_id']}".encode("utf-8")
+            ).hexdigest()
+        )
+        row = records[0]
+        selected_rows.append(row)
+        recording_counts[recording] += 1
+        starts[recording].append(float(row["clip_start_requested_sec"]))
+
+    # Other providers are used only for classes absent from Orcasound. They
+    # fill humpback/transient up to --clips-per-class with provider balancing.
+    for label in ("humpback", "transient"):
+        already = sum(row["Category"] == label for row in selected_rows)
+        target = max(0, args.clips_per_class - already)
+        available = candidates.loc[
+            candidates["Category"].eq(label)
+            & ~candidates["Provider"].fillna("").astype(str).str.casefold().eq(
+                args.primary_provider.casefold()
+            )
+        ].to_dict("records")
         rng.shuffle(available)
         provider_counts: Counter[str] = Counter()
         dataset_counts: Counter[tuple[str, str]] = Counter()
         chosen = 0
-        while available and chosen < args.clips_per_class:
+        while available and chosen < target:
             eligible: list[dict[str, Any]] = []
             for row in available:
                 recording = row["source_recording_id"]
@@ -384,19 +479,32 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str] | None =
 
 def main() -> int:
     args = parse_args()
-    for path in (args.annotations_csv, args.extraction_plan_csv):
+    if args.background_plan_csv is None:
+        args.background_plan_csv = (
+            args.extraction_plan_csv.parent
+            / "multispecies_cetacean_background_plan.csv"
+        )
+    for path in (
+        args.annotations_csv,
+        args.extraction_plan_csv,
+        args.background_plan_csv,
+    ):
         if not path.is_file():
             raise FileNotFoundError(path)
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     annotations = pd.read_csv(args.annotations_csv, low_memory=False)
     extraction = pd.read_csv(args.extraction_plan_csv, low_memory=False)
+    background_plan = pd.read_csv(args.background_plan_csv, low_memory=False)
     frame = add_source_metadata(annotations, extraction)
     frame = frame.loc[frame["split"].fillna("").astype(str).str.casefold().eq(args.split.casefold())].copy()
     if frame.empty:
         raise RuntimeError(f"No annotations were assigned to split={args.split!r}")
 
     candidates = proposed_candidates(frame, args)
+    planned_background = background_candidates(background_plan, args)
+    if not planned_background.empty:
+        candidates = pd.concat((candidates, planned_background), ignore_index=True, sort=False)
     candidates.to_csv(output_dir / "candidate_intervals_audit.csv", index=False)
     selected = balanced_select(candidates, args)
     selected.to_csv(output_dir / "selected_intervals_plan.csv", index=False)
@@ -436,10 +544,16 @@ def main() -> int:
             if duration is None:
                 duration = probe_duration(ffprobe, source, args.retries)
                 duration_cache[recording] = duration
-            if duration < args.clip_seconds:
+            # Some nominal 60-second Orcasound files probe a fraction of a
+            # second short because of container/sample rounding. FFmpeg pads
+            # that small difference below; reject only materially short files.
+            if duration + 0.25 < args.clip_seconds:
                 raise RuntimeError(f"source duration {duration:.3f}s is shorter than requested clip")
             requested = float(row["clip_start_requested_sec"])
-            actual_start = min(max(0.0, requested), duration - args.clip_seconds)
+            actual_start = min(
+                max(0.0, requested),
+                max(0.0, duration - args.clip_seconds),
+            )
             anchor = float(row["event_anchor_sec"])
             if not actual_start <= anchor <= actual_start + args.clip_seconds:
                 raise RuntimeError("duration-boundary adjustment would exclude the target annotation")
@@ -476,6 +590,11 @@ def main() -> int:
         "sample_rate": args.sample_rate,
         "seed": args.seed,
         "requested_per_class": args.clips_per_class,
+        "primary_provider": args.primary_provider,
+        "primary_provider_policy": (
+            "all eligible source recordings once; other providers only fill "
+            "humpback and transient"
+        ),
         "completed": len(manifest),
         "class_counts": manifest["Category"].value_counts().to_dict(),
         "provider_counts": manifest["Provider"].value_counts().to_dict(),
