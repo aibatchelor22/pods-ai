@@ -40,7 +40,7 @@ import numpy as np
 import pandas as pd
 import soundfile as sf
 import torch
-from scipy.signal import butter, sosfilt, sosfiltfilt
+from scipy.signal import butter, resample_poly, sosfilt, sosfiltfilt
 from sklearn.metrics import accuracy_score, confusion_matrix, precision_recall_fscore_support
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, TensorDataset, WeightedRandomSampler
@@ -385,6 +385,7 @@ class ArchiveAudioCollator:
         mean_subtract: bool,
         high_pass_cutoff_hz: float | None,
         high_pass_order: int,
+        runtime_resample: bool = True,
         level_normalizer: ActiveRmsNormalizer | None = None,
         augmenter: WaveformAugmenter | None = None,
         feature_augmenter: ASTFeatureAugmenter | None = None,
@@ -392,6 +393,7 @@ class ArchiveAudioCollator:
         self.feature_extractor = feature_extractor
         self.target_samples = round(clip_seconds * SAMPLE_RATE)
         self.mean_subtract = mean_subtract
+        self.runtime_resample = runtime_resample
         self.level_normalizer = level_normalizer
         self.augmenter = augmenter
         self.feature_augmenter = feature_augmenter
@@ -435,10 +437,20 @@ class ArchiveAudioCollator:
                 raise RuntimeError(f"Could not read {member_path!r} from {archive_path}") from exc
             audio, rate = sf.read(io.BytesIO(audio_bytes), dtype="float32", always_2d=False)
             source_description = f"{archive_path}::{member_path}"
-        if rate != SAMPLE_RATE:
-            raise ValueError(f"{source_description} is {rate} Hz, expected {SAMPLE_RATE}")
         if audio.ndim == 2:
             audio = audio[:, 0]
+        if rate != SAMPLE_RATE:
+            if not self.runtime_resample:
+                raise ValueError(
+                    f"{source_description} is {rate} Hz, expected {SAMPLE_RATE}; "
+                    "enable --runtime-resample for unmodified supplemental audio"
+                )
+            divisor = math.gcd(int(rate), SAMPLE_RATE)
+            audio = resample_poly(
+                audio,
+                SAMPLE_RATE // divisor,
+                int(rate) // divisor,
+            ).astype(np.float32, copy=False)
         if len(audio) > self.target_samples:
             audio = audio[: self.target_samples]
         elif len(audio) < self.target_samples:
@@ -924,6 +936,8 @@ REMOTE_MARKER = re.compile(r"(^|[\\/_-])remote([\\/_-]|$)", re.IGNORECASE)
 
 
 def direct_remote_reason(row: dict[str, Any], manifest: Path) -> str:
+    if clean(row.get("is_remote")) and bool_value(row.get("is_remote")):
+        return "is_remote"
     if clean(row.get("extraction_mode")).casefold() == "remote_seek":
         return "extraction_mode"
     for column in ("shard_id", "storage_key", "kaggle_dataset_id"):
@@ -1016,6 +1030,7 @@ def discover_rows(
     exclude_remote_data: bool = False,
     exclude_remote_background: bool = False,
     remote_filter_usage: Counter[str] | None = None,
+    input_dataset_pattern: re.Pattern[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[Path], list[Path]]:
     manifests = sorted({path.resolve() for root in roots for path in root.rglob(manifest_name)})
     if not manifests:
@@ -1041,6 +1056,10 @@ def discover_rows(
     for manifest in manifests:
         used = False
         dataset_id, dataset_root = input_dataset_identity(manifest, roots)
+        if input_dataset_pattern is not None and not input_dataset_pattern.fullmatch(
+            dataset_id
+        ):
+            continue
         with manifest.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
             missing = required.difference(reader.fieldnames or [])
@@ -1241,6 +1260,7 @@ def preprocessing_from_checkpoint(args: argparse.Namespace) -> tuple[dict[str, A
             augmentation.get("level_normalization_active_percentile", 80.0)
         ),
         "clip_seconds": args.clip_seconds,
+        "runtime_resample": args.runtime_resample,
     }
     if args.mean_subtract is not None:
         settings["mean_subtract"] = args.mean_subtract
@@ -1947,6 +1967,7 @@ def train_audio_model(
         "class_weights": weight_values,
         "preprocessing": {
             "clip_seconds": float(args.clip_seconds),
+            "runtime_resample": bool(args.runtime_resample),
             "mean_subtract_argument": args.mean_subtract,
             "high_pass_filter_argument": args.high_pass_filter,
             "high_pass_cutoff_hz_argument": args.high_pass_cutoff_hz,
@@ -2240,6 +2261,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--manifest-name", default="multispecies_cetacean_manifest.csv")
     parser.add_argument(
+        "--input-dataset-id-regex",
+        help=(
+            "Optional full-match regex for Kaggle dataset IDs. Use this to select "
+            "only the physical V3 shards when V2 or ablation datasets are attached."
+        ),
+    )
+    parser.add_argument(
         "--exclude-training-clips-csv",
         type=Path,
         action="append",
@@ -2393,6 +2421,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-train-files", type=int)
     parser.add_argument("--max-val-files", type=int)
     parser.add_argument("--clip-seconds", type=float, default=3.0)
+    parser.add_argument(
+        "--runtime-resample",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Resample unmodified supplemental WAVs to 16 kHz in memory during "
+            "training without changing the stored dataset files (default: enabled)."
+        ),
+    )
     parser.add_argument(
         "--undbio-trigger-policy",
         choices=["ignore", "positive", "negative"],
@@ -2612,6 +2649,11 @@ def main() -> int:
         )
     audit_usage: Counter[str] = Counter()
     remote_filter_usage: Counter[str] = Counter()
+    input_dataset_pattern = (
+        re.compile(args.input_dataset_id_regex, re.IGNORECASE)
+        if args.input_dataset_id_regex
+        else None
+    )
 
     train_rows, train_manifests, train_archives = discover_rows(
         roots,
@@ -2626,6 +2668,7 @@ def main() -> int:
         args.exclude_remote_data,
         args.exclude_remote_background,
         remote_filter_usage,
+        input_dataset_pattern,
     )
     val_rows, val_manifests, val_archives = discover_rows(
         roots,
@@ -2640,6 +2683,7 @@ def main() -> int:
         args.exclude_remote_data,
         args.exclude_remote_background,
         remote_filter_usage,
+        input_dataset_pattern,
     )
     excluded_training_ids = load_training_clip_exclusions(args.exclude_training_clips_csv)
     matched_training_exclusions: set[str] = set()
@@ -2736,6 +2780,7 @@ def main() -> int:
         preprocessing["mean_subtract"],
         preprocessing["high_pass_cutoff_hz"] if preprocessing["high_pass_filter"] else None,
         preprocessing["high_pass_order"],
+        runtime_resample=args.runtime_resample,
         level_normalizer=level_normalizer,
     )
     waveform_augmenter = (
@@ -2759,6 +2804,7 @@ def main() -> int:
         preprocessing["mean_subtract"],
         preprocessing["high_pass_cutoff_hz"] if preprocessing["high_pass_filter"] else None,
         preprocessing["high_pass_order"],
+        runtime_resample=args.runtime_resample,
         level_normalizer=level_normalizer,
         augmenter=waveform_augmenter,
         feature_augmenter=feature_augmenter,
@@ -2771,6 +2817,8 @@ def main() -> int:
     print(f"Multi-GPU requested:    {args.multi_gpu}")
     print(f"Backbone frozen:        {args.freeze_backbone}")
     print(f"Train/validation clips: {len(train_rows):,} / {len(val_rows):,}")
+    print(f"Input dataset filter:   {args.input_dataset_id_regex or 'none'}")
+    print(f"Runtime resampling:     {args.runtime_resample}")
     print(f"Train shard archives:   {len(train_archives)}")
     print(f"Validation archives:    {len(val_archives)}")
     print(f"UndBio trigger policy:  {args.undbio_trigger_policy}")
@@ -3002,6 +3050,8 @@ def main() -> int:
         "event_group_sampling": args.event_group_sampling,
         "domain_balanced_sampling": args.domain_balanced_sampling,
         "domain_columns": args.domain_columns,
+        "input_dataset_id_regex": args.input_dataset_id_regex,
+        "runtime_resample": args.runtime_resample,
         "training_domain_count": len(train_domain_counts),
         "input_data_provenance": input_provenance,
         "exclude_remote_data": args.exclude_remote_data,
