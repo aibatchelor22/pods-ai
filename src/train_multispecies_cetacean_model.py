@@ -1663,7 +1663,12 @@ def train_head(
         head.train()
         total_loss = 0.0
         examples = 0
-        for features, trigger, source, ecotype in loader:
+        interval_loss = 0.0
+        interval_examples = 0
+        interval_batches = 0
+        epoch_started = time.monotonic()
+        interval_started = epoch_started
+        for batch_index, (features, trigger, source, ecotype) in enumerate(loader, start=1):
             features = features.to(device, non_blocking=True)
             trigger = trigger.to(device, non_blocking=True)
             source = source.to(device, non_blocking=True)
@@ -1680,8 +1685,35 @@ def train_head(
             )
             loss.backward()
             optimizer.step()
-            total_loss += float(loss.detach()) * len(features)
-            examples += len(features)
+            batch_examples = len(features)
+            weighted_loss = float(loss.detach()) * batch_examples
+            total_loss += weighted_loss
+            examples += batch_examples
+            interval_loss += weighted_loss
+            interval_examples += batch_examples
+            interval_batches += 1
+            if (
+                batch_index % args.progress_every_batches == 0
+                or batch_index == len(loader)
+            ):
+                now = time.monotonic()
+                elapsed = max(now - epoch_started, 1e-9)
+                interval_elapsed = max(now - interval_started, 1e-9)
+                batch_rate = batch_index / elapsed
+                remaining = len(loader) - batch_index
+                eta = remaining / batch_rate if batch_rate > 0 else 0.0
+                print(
+                    f"  epoch {epoch}: {batch_index:,}/{len(loader):,} batches; "
+                    f"recent_loss={interval_loss / max(interval_examples, 1):.5f}; "
+                    f"running_loss={total_loss / max(examples, 1):.5f}; "
+                    f"elapsed={format_duration(elapsed)}; "
+                    f"epoch_eta={format_duration(eta)}; "
+                    f"rate={interval_batches / interval_elapsed:.2f} batch/s"
+                )
+                interval_loss = 0.0
+                interval_examples = 0
+                interval_batches = 0
+                interval_started = now
         metrics, _ = predict(
             head, val_embeddings, val_labels, args.head_batch_size, device
         )
