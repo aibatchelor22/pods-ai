@@ -693,6 +693,16 @@ def build_parser() -> argparse.ArgumentParser:
             "--prepared-inventory-csv."
         ),
     )
+    parser.add_argument(
+        "--prepared-audio-verification",
+        choices=("none", "sample", "all"),
+        default="sample",
+        help=(
+            "Filesystem verification for mounted prepared audio. 'sample' checks "
+            "up to 256 evenly spaced files; 'all' checks every file and can be "
+            "very slow on Kaggle mounts."
+        ),
+    )
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--allow-missing-detectors", action="store_true")
     parser.add_argument("--threshold", action="append", default=[], metavar="DETECTOR=VALUE")
@@ -752,12 +762,29 @@ def main() -> int:
             inventory["staged_wav"] = inventory["staged_wav"].map(
                 lambda value: str(audio_dir / Path(str(value)).name)
             )
-            missing_audio = inventory[~inventory["staged_wav"].map(lambda value: Path(value).is_file())]
+            if args.prepared_audio_verification == "all":
+                checked_audio = inventory
+            elif args.prepared_audio_verification == "sample" and len(inventory):
+                sample_count = min(256, len(inventory))
+                sample_indices = np.linspace(
+                    0, len(inventory) - 1, sample_count, dtype=int
+                )
+                checked_audio = inventory.iloc[np.unique(sample_indices)]
+            else:
+                checked_audio = inventory.iloc[0:0]
+            missing_audio = checked_audio[
+                ~checked_audio["staged_wav"].map(lambda value: Path(value).is_file())
+            ]
             if len(missing_audio):
                 examples = missing_audio["staged_wav"].head(10).tolist()
                 raise FileNotFoundError(
-                    f"{len(missing_audio):,} prepared WAVs are missing; examples={examples}"
+                    f"{len(missing_audio):,} checked prepared WAVs are missing; "
+                    f"examples={examples}"
                 )
+            print(
+                f"Prepared audio verification: checked {len(checked_audio):,}/"
+                f"{len(inventory):,} files ({args.prepared_audio_verification})"
+            )
             atomic_csv(inventory, inventory_path)
     else:
         splits = {value.casefold() for value in args.splits}
