@@ -151,6 +151,57 @@ def extract_wav(
     os.replace(temporary, output)
 
 
+def extract_wav_batch(
+    ffmpeg: str,
+    source: Path,
+    requests: Sequence[tuple[float, float, Path]],
+    sample_rate: int,
+) -> None:
+    """Extract several independently seekable windows in one FFmpeg process."""
+    if not requests:
+        return
+    if len(requests) == 1:
+        start, duration, output = requests[0]
+        extract_wav(ffmpeg, source, start, duration, sample_rate, output)
+        return
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    temporary_paths: list[Path] = []
+    for start, _, _ in requests:
+        command.extend(["-ss", f"{start:.9f}", "-i", str(source)])
+    for input_index, (_, duration, output) in enumerate(requests):
+        sample_count = int(round(duration * sample_rate))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output.with_suffix(".partial.wav")
+        temporary_paths.append(temporary)
+        command.extend(
+            [
+                "-map",
+                f"{input_index}:a:0",
+                "-t",
+                f"{duration:.9f}",
+                "-af",
+                (
+                    "pan=mono|c0=c0,"
+                    f"aresample={sample_rate}:resampler=soxr:precision=28,"
+                    f"apad=whole_len={sample_count},atrim=end_sample={sample_count}"
+                ),
+                "-c:a",
+                "pcm_s16le",
+                str(temporary),
+            ]
+        )
+    result = subprocess.run(command, text=True, capture_output=True, check=False)
+    if result.returncode != 0:
+        for temporary in temporary_paths:
+            if temporary.exists():
+                temporary.unlink()
+        raise RuntimeError(result.stderr[-4000:])
+    for (_, _, output), temporary in zip(requests, temporary_paths):
+        if not temporary.is_file() or temporary.stat().st_size <= 44:
+            raise RuntimeError(f"FFmpeg did not create a valid WAV: {temporary}")
+        os.replace(temporary, output)
+
+
 def validate_wav(path: Path, sample_rate: int, duration_seconds: float) -> dict[str, Any]:
     if sf is None:
         raise RuntimeError("soundfile is required: pip install -q soundfile")
@@ -193,6 +244,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--sample-rate", type=int, default=16000)
+    parser.add_argument(
+        "--ffmpeg-batch-size",
+        type=int,
+        default=16,
+        help="Maximum windows from one source extracted per FFmpeg invocation.",
+    )
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--download-retries", type=int, default=3)
     parser.add_argument("--http-timeout-seconds", type=int, default=180)
@@ -206,7 +263,7 @@ def parse_args() -> argparse.Namespace:
         or args.max_candidates_per_provider < 0
     ):
         parser.error("candidate offset/count must be nonnegative")
-    if args.sample_rate <= 0 or args.progress_every <= 0:
+    if args.sample_rate <= 0 or args.progress_every <= 0 or args.ffmpeg_batch_size <= 0:
         parser.error("sample rate and progress interval must be positive")
     return args
 
@@ -289,6 +346,55 @@ def main() -> int:
                     args.download_retries,
                     args.download_chunk_mb * 1024 * 1024,
                 )
+            pending_extractions: list[tuple[dict[str, str], float, float, Path]] = []
+            for row in source_rows:
+                candidate_id = clean(row.get("candidate_id"))
+                staged = stage_dir / f"{candidate_id}.wav"
+                if staged.is_file():
+                    continue
+                start = number(row.get("candidate_start_sec"))
+                duration = number(row.get("clip_duration_sec"), 3.0)
+                if not math.isfinite(start) or start < 0 or duration <= 0:
+                    failure = {
+                        "clip_id": candidate_id,
+                        "source_recording_id": source_id,
+                        "error": "invalid candidate start or duration",
+                    }
+                    append_jsonl(failure_path, failure)
+                    failures[candidate_id] = failure
+                    continue
+                pending_extractions.append((row, start, duration, staged))
+            for batch_offset in range(0, len(pending_extractions), args.ffmpeg_batch_size):
+                batch = pending_extractions[
+                    batch_offset : batch_offset + args.ffmpeg_batch_size
+                ]
+                requests = [(start, duration, staged) for _, start, duration, staged in batch]
+                try:
+                    extract_wav_batch(args.ffmpeg, source_path, requests, args.sample_rate)
+                except Exception as batch_exc:
+                    print(
+                        f"WARNING: batched FFmpeg extraction failed for {source_id}; "
+                        f"retrying {len(batch)} windows individually: {batch_exc}"
+                    )
+                    for row, start, duration, staged in batch:
+                        candidate_id = clean(row.get("candidate_id"))
+                        try:
+                            extract_wav(
+                                args.ffmpeg,
+                                source_path,
+                                start,
+                                duration,
+                                args.sample_rate,
+                                staged,
+                            )
+                        except Exception as exc:
+                            failure = {
+                                "clip_id": candidate_id,
+                                "source_recording_id": source_id,
+                                "error": repr(exc),
+                            }
+                            append_jsonl(failure_path, failure)
+                            failures[candidate_id] = failure
             for row in source_rows:
                 candidate_id = clean(row.get("candidate_id"))
                 staged = stage_dir / f"{candidate_id}.wav"
@@ -298,13 +404,8 @@ def main() -> int:
                     if not math.isfinite(start) or start < 0 or duration <= 0:
                         raise ValueError("invalid candidate start or duration")
                     if not staged.is_file():
-                        extract_wav(
-                            args.ffmpeg,
-                            source_path,
-                            start,
-                            duration,
-                            args.sample_rate,
-                            staged,
+                        raise FileNotFoundError(
+                            f"Candidate WAV was not created during source extraction: {staged}"
                         )
                     qc = validate_wav(staged, args.sample_rate, duration)
                     inventory = dict(row)

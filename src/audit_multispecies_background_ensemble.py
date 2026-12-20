@@ -55,8 +55,8 @@ except ImportError:  # permit --help and score-report merging without SciPy
 MANIFEST_NAME = "multispecies_cetacean_manifest.csv"
 SUPPORTED_DETECTORS = ("cook_inlet", "google_whale", "orcahello", "google_humpback")
 DEFAULT_THRESHOLDS = {
-    "cook_inlet": 0.30,
-    "google_whale": 0.30,
+    "cook_inlet": 0.50,
+    "google_whale": 0.50,
     "orcahello": 0.30,
     "google_humpback": 0.30,
 }
@@ -420,10 +420,15 @@ def run_cook_inlet(inventory: pd.DataFrame, args: argparse.Namespace) -> None:
             "Download the official binary.ckpt base checkpoint from Zenodo."
         )
     dataset = "multispecies_background_audit"
+    audio_source = (
+        args.prepared_audio_dir.resolve()
+        if args.prepared_audio_dir is not None
+        else (args.output_dir / "staged_wavs").resolve()
+    )
     command = [
         sys.executable, str(script), "--config", str(config),
         "--checkpoint", str(args.cook_inlet_checkpoint.resolve()),
-        "--audios_source", str((args.output_dir / "staged_wavs").resolve()),
+        "--audios_source", str(audio_source),
         "--dataset", dataset, "--temperature", str(args.cook_inlet_temperature),
         "--normalize", "--batch_size", str(args.batch_size),
         "--num_workers", str(args.workers),
@@ -672,6 +677,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--reuse-inventory", action="store_true",
         help="Score the existing background_inventory.csv without rediscovery/restaging",
     )
+    parser.add_argument(
+        "--prepared-inventory-csv",
+        type=Path,
+        help=(
+            "Read-only mounted background_inventory.csv from a previous extraction "
+            "notebook or Kaggle dataset. Used with --reuse-inventory."
+        ),
+    )
+    parser.add_argument(
+        "--prepared-audio-dir",
+        type=Path,
+        help=(
+            "Read-only mounted staged_wavs directory corresponding to "
+            "--prepared-inventory-csv."
+        ),
+    )
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--allow-missing-detectors", action="store_true")
     parser.add_argument("--threshold", action="append", default=[], metavar="DETECTOR=VALUE")
@@ -686,7 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cook-inlet-checkpoint", type=Path, default=Path("/kaggle/input/cook-inlet-belugas-checkpoints/binary.ckpt"))
     parser.add_argument("--cook-inlet-temperature", type=float, default=3.0)
     parser.add_argument("--bacpipe-repo", type=Path, default=Path("/kaggle/working/bacpipe"))
-    parser.add_argument("--orcahello-repo", type=Path, default=Path("/kaggle/working/aifororcas-livesystem"))
+    parser.add_argument(
+        "--orcahello-repo",
+        type=Path,
+        default=Path("/kaggle/working/orcahello"),
+    )
     parser.add_argument("--orcahello-model", default="orcasound/orcahello-srkw-detector-v1")
     parser.add_argument("--google-humpback-url", default="https://tfhub.dev/google/humpback_whale/1")
     parser.add_argument("--review-red", type=int, default=0, help="0 includes every red clip")
@@ -701,12 +726,39 @@ def main() -> int:
     args = build_parser().parse_args()
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if (args.prepared_inventory_csv is None) != (args.prepared_audio_dir is None):
+        raise ValueError(
+            "--prepared-inventory-csv and --prepared-audio-dir must be supplied together"
+        )
+    if args.prepared_inventory_csv is not None and not args.reuse_inventory:
+        raise ValueError("Mounted prepared inputs require --reuse-inventory")
     thresholds = parse_thresholds(args.threshold)
     inventory_path = args.output_dir / "background_inventory.csv"
     if args.report_only or args.reuse_inventory:
-        if not inventory_path.is_file():
-            raise FileNotFoundError(f"Prepared inventory not found: {inventory_path}")
-        inventory = pd.read_csv(inventory_path, low_memory=False)
+        source_inventory = (
+            args.prepared_inventory_csv.expanduser().resolve()
+            if args.prepared_inventory_csv is not None
+            else inventory_path
+        )
+        if not source_inventory.is_file():
+            raise FileNotFoundError(f"Prepared inventory not found: {source_inventory}")
+        inventory = pd.read_csv(source_inventory, low_memory=False)
+        if args.prepared_audio_dir is not None:
+            audio_dir = args.prepared_audio_dir.expanduser().resolve()
+            if not audio_dir.is_dir():
+                raise NotADirectoryError(audio_dir)
+            if "staged_wav" not in inventory:
+                raise ValueError("Prepared inventory lacks staged_wav")
+            inventory["staged_wav"] = inventory["staged_wav"].map(
+                lambda value: str(audio_dir / Path(str(value)).name)
+            )
+            missing_audio = inventory[~inventory["staged_wav"].map(lambda value: Path(value).is_file())]
+            if len(missing_audio):
+                examples = missing_audio["staged_wav"].head(10).tolist()
+                raise FileNotFoundError(
+                    f"{len(missing_audio):,} prepared WAVs are missing; examples={examples}"
+                )
+            atomic_csv(inventory, inventory_path)
     else:
         splits = {value.casefold() for value in args.splits}
         rows = discover_background_rows(args.data_root.resolve(), splits, args.scope)
