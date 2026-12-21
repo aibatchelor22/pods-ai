@@ -314,18 +314,48 @@ def run_google_humpback(inventory: pd.DataFrame, args: argparse.Namespace) -> No
     print(f"Loading TF Hub humpback model: {args.google_humpback_url}")
     model = hub.load(args.google_humpback_url)
     score_fn = model.signatures["score"]
+    metadata = model.signatures["metadata"]()
+    input_sample_rate = int(np.asarray(metadata["input_sample_rate"].numpy()).reshape(-1)[0])
+    context_width_samples = int(
+        np.asarray(metadata["context_width_samples"].numpy()).reshape(-1)[0]
+    )
+    print(
+        "Google humpback input contract: "
+        f"sample_rate={input_sample_rate:,} Hz; "
+        f"context_width={context_width_samples:,} samples "
+        f"({context_width_samples / input_sample_rate:.4f} s)"
+    )
     pending: list[dict[str, Any]] = []
     todo = inventory[~inventory["clip_id"].astype(str).isin(done)]
     for count, row in enumerate(todo.itertuples(index=False), 1):
         audio, sample_rate = sf.read(row.staged_wav, dtype="float32", always_2d=True)
-        mono = resample(audio[:, 0], int(sample_rate), 10_000)
+        mono = resample(audio[:, 0], int(sample_rate), input_sample_rate)
+        original_samples = int(len(mono))
+        if original_samples < context_width_samples:
+            padding = context_width_samples - original_samples
+            left_padding = padding // 2
+            right_padding = padding - left_padding
+            mono = np.pad(mono, (left_padding, right_padding), mode="constant")
         waveform = tf.expand_dims(tf.expand_dims(tf.convert_to_tensor(mono), 1), 0)
-        values = score_fn(waveform=waveform, context_step_samples=tf.cast(10_000, tf.int64))
+        values = score_fn(
+            waveform=waveform,
+            context_step_samples=tf.cast(input_sample_rate, tf.int64),
+        )
         scores = np.asarray(values["scores"].numpy()).reshape(-1)
+        if not scores.size:
+            raise RuntimeError(
+                "Google humpback returned no scoring windows for "
+                f"clip_id={row.clip_id}; original_samples={original_samples}; "
+                f"submitted_samples={len(mono)}; "
+                f"context_width_samples={context_width_samples}"
+            )
         pending.append({
             "clip_id": str(row.clip_id),
-            "google_humpback_score": float(np.max(scores)) if scores.size else 0.0,
-            "google_humpback_mean_score": float(np.mean(scores)) if scores.size else 0.0,
+            "google_humpback_score": float(np.max(scores)),
+            "google_humpback_mean_score": float(np.mean(scores)),
+            "google_humpback_score_windows": int(scores.size),
+            "google_humpback_original_samples": original_samples,
+            "google_humpback_submitted_samples": int(len(mono)),
         })
         append_checkpoint(pending, score_path, args.checkpoint_every)
         if count % 100 == 0:
