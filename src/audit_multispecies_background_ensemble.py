@@ -704,6 +704,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument(
+        "--skip-review-bundle",
+        action="store_true",
+        help=(
+            "Write the combined audit report and summary tables without copying "
+            "or archiving manual-review WAV files"
+        ),
+    )
     parser.add_argument("--allow-missing-detectors", action="store_true")
     parser.add_argument("--threshold", action="append", default=[], metavar="DETECTOR=VALUE")
     parser.add_argument("--master-annotations-csv", type=Path)
@@ -822,7 +830,10 @@ def main() -> int:
         atomic_csv(pd.DataFrame(failures, columns=["detector", "error"]), args.output_dir / "detector_failures.csv")
     audit = risk_report(args, thresholds)
     summary_tables(audit, args.output_dir)
-    make_review_bundle(audit, args)
+    if args.skip_review_bundle:
+        print("Skipping manual-review WAV bundle")
+    else:
+        make_review_bundle(audit, args)
     write_report(audit, args, thresholds)
     return 0
 
