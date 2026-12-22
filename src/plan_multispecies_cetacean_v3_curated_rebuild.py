@@ -296,6 +296,22 @@ def load_source_assignments(path: Path | None) -> dict[str, dict[str, str]]:
     return result
 
 
+def load_clip_assignments(path: Path | None) -> dict[str, dict[str, str]]:
+    if path is None:
+        return {}
+    rows = read_csv(path)
+    require_columns(rows, {"clip_id", "proposed_split"}, str(path))
+    result: dict[str, dict[str, str]] = {}
+    for row in rows:
+        clip_id = clean(row.get("clip_id"))
+        if not clip_id:
+            continue
+        if clip_id in result:
+            raise RuntimeError(f"Duplicate clip_id in {path}: {clip_id}")
+        result[clip_id] = dict(row)
+    return result
+
+
 def proposed_shard_for(row: Mapping[str, Any], proposed_split: str, assignment: Mapping[str, Any]) -> str:
     explicit = clean(assignment.get("planned_shard_id"))
     if explicit:
@@ -312,6 +328,7 @@ def apply_existing_plan(
     physical_rows: Sequence[Mapping[str, Any]],
     audit_by_id: Mapping[str, Mapping[str, Any]],
     source_assignments: Mapping[str, Mapping[str, Any]],
+    clip_assignments: Mapping[str, Mapping[str, Any]],
     accepted_tier: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     plan: list[dict[str, Any]] = []
@@ -324,7 +341,7 @@ def apply_existing_plan(
         row = dict(raw)
         clip_id = clean(row.get("clip_id"))
         source_id = clean(row.get("source_recording_id"))
-        assignment = source_assignments.get(source_id, {})
+        assignment = clip_assignments.get(clip_id) or source_assignments.get(source_id, {})
         current_split = clean(row.get("split"))
         proposed_split = clean(assignment.get("proposed_split")) or current_split
         proposed_shard = proposed_shard_for(row, proposed_split, assignment)
@@ -551,6 +568,11 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--orcasound-supplemental-assignments-csv",
+        type=Path,
+        help="Optional leakage-safe v3_orcasound_training_clip_assignments.csv.",
+    )
+    parser.add_argument(
         "--orcasound-plan-dir",
         type=Path,
         help=(
@@ -588,6 +610,11 @@ def main() -> int:
         if args.orcasound_source_assignments_csv
         else None
     )
+    supplemental_assignments_path = (
+        args.orcasound_supplemental_assignments_csv.expanduser().resolve()
+        if args.orcasound_supplemental_assignments_csv
+        else None
+    )
     validation_60s_path = (
         args.orcasound_validation_60s_csv.expanduser().resolve()
         if args.orcasound_validation_60s_csv
@@ -602,6 +629,9 @@ def main() -> int:
         plan_dir = args.orcasound_plan_dir.expanduser().resolve()
         source_assignments_path = source_assignments_path or find_unique_below(
             plan_dir, "v3_source_split_assignments.csv", optional=True
+        )
+        supplemental_assignments_path = supplemental_assignments_path or find_unique_below(
+            plan_dir, "v3_orcasound_training_clip_assignments.csv", optional=True
         )
         validation_60s_path = validation_60s_path or find_unique_below(
             plan_dir, "v3_orcasound_60s_validation_manifest.csv", optional=True
@@ -619,10 +649,12 @@ def main() -> int:
 
     audit_by_id = {clean(row.get("clip_id")): row for row in existing_audit}
     source_assignments = load_source_assignments(source_assignments_path)
+    clip_assignments = load_clip_assignments(supplemental_assignments_path)
     existing_plan, exclusions, orcasound_changes = apply_existing_plan(
         physical_rows,
         audit_by_id,
         source_assignments,
+        clip_assignments,
         args.accepted_risk_tier,
     )
     clean_candidates = [
@@ -763,7 +795,7 @@ def main() -> int:
         "planned_total_clips": len(combined_plan),
         "orcasound_assignment_mode": (
             "explicit_leakage_safe_source_assignments"
-            if source_assignments
+            if source_assignments or clip_assignments
             else "retain_current_v3_rebalanced_assignments"
         ),
         "orcasound_split_changes": len(orcasound_changes),
