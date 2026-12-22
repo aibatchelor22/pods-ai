@@ -289,7 +289,9 @@ def load_plan(plan_dir: Path) -> tuple[dict[str, dict[str, str]], dict[str, dict
 def load_curated_rebuild_plan(
     curated_dir: Path,
     shard_by_id: dict[str, dict[str, str]],
-) -> tuple[dict[str, dict[str, str]], Path]:
+    *,
+    kaggle_owner: str,
+) -> tuple[dict[str, dict[str, str]], Path, dict[str, dict[str, str]]]:
     existing_path = find_unique(curated_dir, "v3_curated_existing_clip_plan.csv")
     supplemental_path = find_unique(
         curated_dir, "v3_supplemental_background_manifest.csv"
@@ -321,9 +323,15 @@ def load_curated_rebuild_plan(
         for row in shard_by_id.values()
         if clean(row.get("kaggle_dataset_id"))
     ]
-    if not existing_dataset_ids:
-        raise RuntimeError("Base plan contains no Kaggle dataset IDs")
-    owner = existing_dataset_ids[0].split("/", 1)[0]
+    owner = (
+        existing_dataset_ids[0].split("/", 1)[0]
+        if existing_dataset_ids
+        else clean(kaggle_owner)
+    )
+    if not owner:
+        raise RuntimeError(
+            "Could not infer the Kaggle owner; supply --kaggle-owner"
+        )
     for row in read_csv(shard_path):
         shard_id = clean(row.get("proposed_shard_id")) or clean(row.get("shard_id"))
         if not shard_id:
@@ -347,7 +355,29 @@ def load_curated_rebuild_plan(
     )
     if unknown:
         raise RuntimeError(f"Curated plan references unknown shards: {unknown}")
-    return curated_by_clip_id, supplemental_path
+    curated_sources: dict[str, dict[str, str]] = {}
+    retained_counts: Counter[str] = Counter()
+    representative: dict[str, dict[str, str]] = {}
+    for row in curated_by_clip_id.values():
+        source_id = clean(row.get("source_recording_id"))
+        if not source_id:
+            raise RuntimeError(
+                f"Curated clip lacks source_recording_id: {row.get('clip_id')}"
+            )
+        representative.setdefault(source_id, row)
+        if clean(row.get("curation_action")).casefold() != "quarantine":
+            retained_counts[source_id] += 1
+    for source_id, count in retained_counts.items():
+        row = representative[source_id]
+        curated_sources[source_id] = {
+            "source_recording_id": source_id,
+            "proposed_split": clean(row.get("proposed_split")),
+            "planned_shard_id": clean(row.get("proposed_shard_id")),
+            "planned_clip_count": str(count),
+            "extraction_mode": clean(row.get("extraction_mode")),
+            "source_size_bytes": clean(row.get("source_size_bytes")),
+        }
+    return curated_by_clip_id, supplemental_path, curated_sources
 
 
 def discover_v2_locators(
@@ -949,7 +979,11 @@ def upload_dataset(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan-dir", type=Path, required=True)
+    parser.add_argument(
+        "--plan-dir",
+        type=Path,
+        help="Legacy/base V3 split plan. Optional when --curated-plan-dir is supplied.",
+    )
     parser.add_argument(
         "--curated-plan-dir",
         type=Path,
@@ -1030,8 +1064,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--progress-every", type=int, default=1000)
     parser.add_argument("--kaggle", default="kaggle")
+    parser.add_argument("--kaggle-owner", default="leonisviridis")
     parser.add_argument("--status-timeout-seconds", type=int, default=1800)
     args = parser.parse_args()
+    if not args.plan_dir and not args.curated_plan_dir:
+        parser.error("At least one of --plan-dir or --curated-plan-dir is required")
     if args.public and not args.upload:
         parser.error("--public requires --upload")
     if args.delete_after_upload and not args.upload:
@@ -1049,7 +1086,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    plan_dir = args.plan_dir.expanduser().resolve()
+    plan_dir = args.plan_dir.expanduser().resolve() if args.plan_dir else None
     work_dir = args.work_dir.expanduser().resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     source_roots = [
@@ -1060,19 +1097,27 @@ def main() -> int:
         if not root.is_dir():
             raise NotADirectoryError(root)
 
-    source_by_id, shard_by_id, default_supplemental = load_plan(plan_dir)
+    if plan_dir is not None:
+        source_by_id, shard_by_id, default_supplemental = load_plan(plan_dir)
+    else:
+        source_by_id = {}
+        shard_by_id = {}
+        default_supplemental = None
     curated_by_clip_id: dict[str, dict[str, str]] | None = None
     curated_supplemental: Path | None = None
     if args.curated_plan_dir:
-        curated_by_clip_id, curated_supplemental = load_curated_rebuild_plan(
-            args.curated_plan_dir.expanduser().resolve(), shard_by_id
+        curated_by_clip_id, curated_supplemental, curated_sources = load_curated_rebuild_plan(
+            args.curated_plan_dir.expanduser().resolve(),
+            shard_by_id,
+            kaggle_owner=args.kaggle_owner,
         )
-        retained_counts: Counter[str] = Counter()
-        for row in curated_by_clip_id.values():
-            if clean(row.get("curation_action")).casefold() != "quarantine":
-                retained_counts[clean(row.get("source_recording_id"))] += 1
-        for source_id, row in source_by_id.items():
-            row["planned_clip_count"] = str(retained_counts[source_id])
+        if source_by_id:
+            for source_id, row in source_by_id.items():
+                row["planned_clip_count"] = str(
+                    as_int(curated_sources.get(source_id, {}).get("planned_clip_count"))
+                )
+        else:
+            source_by_id = curated_sources
     supplemental_by_clip_id: dict[str, dict[str, str]] = {}
     if default_supplemental is not None:
         for row in read_csv(default_supplemental):
@@ -1187,8 +1232,12 @@ def main() -> int:
     plan_files = [
         path
         for path in (
-            find_unique(plan_dir, "v3_source_split_assignments.csv"),
-            find_unique(plan_dir, "v3_shard_summary.csv"),
+            find_unique(plan_dir, "v3_source_split_assignments.csv")
+            if plan_dir is not None
+            else None,
+            find_unique(plan_dir, "v3_shard_summary.csv")
+            if plan_dir is not None
+            else None,
             default_supplemental if args.include_plan_supplemental else None,
             find_unique(
                 args.curated_plan_dir.expanduser().resolve(),
