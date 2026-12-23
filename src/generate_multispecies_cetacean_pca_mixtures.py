@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build leak-safe vocalization/background mixtures for the V2 dataset.
+"""Build leak-safe vocalization/background mixtures for the multispecies dataset.
 
 The script discovers builder-created ``multispecies_cetacean_manifest.csv``
 files, uses annotated TRAIN clips as foreground donors, and uses only ambient
@@ -12,6 +12,10 @@ placed in a background clip from another recording and scaled to a random,
 band-limited SNR. Remote-seek clips can be controlled independently for the
 foreground donor and ambient-background roles, allowing remote annotated
 vocalizations to be mixed exclusively with local backgrounds.
+
+For killer-whale donors, the generator can allocate mixtures equally across
+ecotypes before applying the provider/dataset/recording hierarchy. This keeps
+common ecotypes and large acoustic domains from dominating the synthetic set.
 
 Output is a standalone Kaggle-dataset directory containing a generated-only
 trainer manifest and lossless 16 kHz FLAC files.  Do not concatenate the input
@@ -89,6 +93,44 @@ def parse_counts(value: str | None, labels: list[str], total: int) -> dict[str, 
         counts[label] = int(raw_count)
     if any(count < 0 for count in counts.values()) or sum(counts.values()) < 1:
         raise ValueError("--label-counts must contain non-negative counts with a positive sum")
+    return counts
+
+
+def balanced_counts(values: list[str], total: int) -> dict[str, int]:
+    """Allocate *total* items as evenly as possible in the supplied order."""
+    if not values:
+        raise ValueError("Expected at least one value for balanced allocation")
+    base, remainder = divmod(total, len(values))
+    return {value: base + int(index < remainder) for index, value in enumerate(values)}
+
+
+def parse_named_counts(
+    value: str | None,
+    names: list[str],
+    total: int,
+    argument_name: str,
+) -> dict[str, int]:
+    """Parse NAME=COUNT assignments, requiring an exact requested total."""
+    if value is None:
+        return balanced_counts(names, total)
+    counts = {name: 0 for name in names}
+    for assignment in value.split(","):
+        if "=" not in assignment:
+            raise ValueError(
+                f"{argument_name} must look like "
+                + ",".join(f"{name}=COUNT" for name in names)
+            )
+        name, raw_count = (part.strip() for part in assignment.split("=", 1))
+        if name not in counts:
+            raise ValueError(f"Unknown name in {argument_name}: {name!r}")
+        counts[name] = int(raw_count)
+    if any(count < 0 for count in counts.values()):
+        raise ValueError(f"{argument_name} counts must be non-negative")
+    if sum(counts.values()) != total:
+        raise ValueError(
+            f"{argument_name} must sum to the requested KW mixture count "
+            f"({total:,}); got {sum(counts.values()):,}"
+        )
     return counts
 
 
@@ -471,6 +513,16 @@ def output_row(
     label = clean(donor.get("model_source_label"))
     ecotype = clean(donor.get("clean_ecotype")) if label == "KW" else ""
     is_pca = foreground_mask_method == "pca_percentile"
+    donor_is_remote = bool(donor.get("_is_remote", False))
+    background_is_remote = bool(background.get("_is_remote", False))
+    if donor_is_remote and background_is_remote:
+        remote_role = "donor_and_background"
+    elif donor_is_remote:
+        remote_role = "donor"
+    elif background_is_remote:
+        remote_role = "background"
+    else:
+        remote_role = "none"
     clip_id = f"{'pca_mix' if is_pca else 'controlled_mix'}_{mixture_index:07d}"
     return {
         "clip_id": clip_id,
@@ -498,6 +550,10 @@ def output_row(
         "target_sample_rate": sample_rate,
         "target_sample_count": sample_count,
         "Generated": "TRUE",
+        # Explicit, portable provenance lets the trainer filter this generated
+        # dataset even when the original source-recording plan is unavailable.
+        "is_remote": donor_is_remote or background_is_remote,
+        "remote_role": remote_role,
         "mixture_index": mixture_index,
         "mixture_seed": seed,
         "mixture_method": (
@@ -515,12 +571,12 @@ def output_row(
         "donor_source_recording_id": clean(donor.get("source_recording_id")),
         "donor_provider": clean(donor.get("Provider")),
         "donor_dataset": clean(donor.get("Dataset")),
-        "donor_is_remote": bool(donor.get("_is_remote", False)),
+        "donor_is_remote": donor_is_remote,
         "background_clip_id": clean(background.get("clip_id")),
         "background_source_recording_id": clean(background.get("source_recording_id")),
         "background_provider": clean(background.get("Provider")),
         "background_dataset": clean(background.get("Dataset")),
-        "background_is_remote": bool(background.get("_is_remote", False)),
+        "background_is_remote": background_is_remote,
         "signal_band_rms_before_gain": metrics["signal_band_rms"],
         "background_band_rms": metrics["background_band_rms"],
     }
@@ -601,6 +657,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--donor-labels", default="KW,HW,UndBio")
     parser.add_argument("--num-mixtures", type=int, default=30000)
     parser.add_argument("--label-counts", default=None)
+    parser.add_argument(
+        "--kw-ecotype-sampling",
+        choices=("balanced", "none"),
+        default="balanced",
+        help=(
+            "For KW mixtures, balanced selects the ecotype first with an equal "
+            "requested count and then applies the configured donor hierarchy. "
+            "none samples from the combined eligible KW pool."
+        ),
+    )
+    parser.add_argument(
+        "--kw-ecotypes",
+        default="NRKW,SRKW,OKW,SAR,TKW",
+        help="Comma-separated eligible KW ecotypes and deterministic balance order.",
+    )
+    parser.add_argument(
+        "--kw-ecotype-counts",
+        default=None,
+        help=(
+            "Optional exact KW allocation, for example "
+            "NRKW=2000,SRKW=2000,OKW=2000,SAR=2000,TKW=2000. "
+            "The counts must sum to the requested KW mixture count."
+        ),
+    )
     parser.add_argument("--domain-columns", default="Provider,Dataset")
     parser.add_argument("--require-different-domain", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -692,6 +772,7 @@ def main() -> int:
     manifest_path = Path(args.output_manifest) if args.output_manifest else output_dir / MANIFEST_NAME
     audit_path = output_dir / "pca_mixture_generation_audit.csv"
     balance_path = output_dir / "sampling_balance_report.csv"
+    ecotype_balance_path = output_dir / "kw_ecotype_balance_report.csv"
 
     frame, manifests = discover_rows(roots, args.manifest_name)
     excluded_remote_rows = 0
@@ -716,7 +797,26 @@ def main() -> int:
     if invalid:
         raise ValueError(f"Donors must come from Abiotic,KW,HW,UndBio; got {labels}")
     counts = parse_counts(args.label_counts, labels, args.num_mixtures)
-    schedule = [label for label, count in counts.items() for _ in range(count)]
+    kw_ecotypes = comma_values(args.kw_ecotypes)
+    if len(set(kw_ecotypes)) != len(kw_ecotypes):
+        raise ValueError("--kw-ecotypes must not contain duplicates")
+    kw_ecotype_counts: dict[str, int] = {}
+    schedule: list[tuple[str, str]] = []
+    for label, count in counts.items():
+        if label == "KW" and count and args.kw_ecotype_sampling == "balanced":
+            kw_ecotype_counts = parse_named_counts(
+                args.kw_ecotype_counts,
+                kw_ecotypes,
+                count,
+                "--kw-ecotype-counts",
+            )
+            schedule.extend(
+                (label, ecotype)
+                for ecotype, ecotype_count in kw_ecotype_counts.items()
+                for _ in range(ecotype_count)
+            )
+        else:
+            schedule.extend((label, "") for _ in range(count))
     np.random.default_rng(args.seed).shuffle(schedule)
     domains = comma_values(args.domain_columns)
     missing_domains = set(domains) - set(frame.columns)
@@ -747,9 +847,12 @@ def main() -> int:
     remote_donor_counts = {
         label: int(donors[label]["_is_remote"].sum()) for label in labels
     }
+    # ``clip_kind`` records provenance.  The dataset builder currently maps
+    # ambient negative windows onto the model's Abiotic source class because
+    # the source head has no separate Background output, but that target is not
+    # evidence that an Abiotic event was annotated in the window.
     background_mask = (
         frame["clip_kind"].fillna("").astype(str).str.casefold().eq("background")
-        & frame["model_source_label"].eq("Abiotic")
     )
     excluded_remote_background_rows = (
         int((background_mask & frame["_is_remote"]).sum()) if exclude_remote_backgrounds else 0
@@ -772,6 +875,13 @@ def main() -> int:
     for label, count in counts.items():
         if count and donors[label].empty:
             raise ValueError(f"No eligible {label} donor rows")
+    if kw_ecotype_counts:
+        for ecotype, count in kw_ecotype_counts.items():
+            eligible = donors["KW"]["clean_ecotype"].map(clean).eq(ecotype)
+            if count and not bool(eligible.any()):
+                raise ValueError(
+                    f"No eligible KW donor rows for requested ecotype {ecotype!r}"
+                )
     frame_domains = frame.apply(lambda row: domain_key(row, domains), axis=1)
     frame["_provider_key"] = (
         frame["Provider"].fillna("").astype(str).str.strip().replace("", "<missing>")
@@ -796,6 +906,16 @@ def main() -> int:
     donor_samplers = {
         label: HierarchicalSampler(donors[label]) if balanced else None for label in labels
     }
+    kw_ecotype_pools: dict[str, pd.DataFrame] = {}
+    kw_ecotype_samplers: dict[str, HierarchicalSampler | None] = {}
+    for ecotype, count in kw_ecotype_counts.items():
+        if not count:
+            continue
+        pool = donors["KW"].loc[
+            donors["KW"]["clean_ecotype"].map(clean).eq(ecotype)
+        ]
+        kw_ecotype_pools[ecotype] = pool
+        kw_ecotype_samplers[ecotype] = HierarchicalSampler(pool) if balanced else None
     # With cross-domain mixing there are normally only a modest number of
     # provider/dataset domains. Build each eligible background hierarchy once
     # and reuse it instead of filtering the full table for every mixture.
@@ -831,6 +951,14 @@ def main() -> int:
     print("Eligible donors:       " + ", ".join(f"{label}={len(donors[label]):,}" for label in labels))
     print(f"Ambient backgrounds:   {len(backgrounds):,}")
     print(f"Requested mixtures:    {len(schedule):,} ({counts})")
+    if kw_ecotype_counts:
+        print(
+            "Requested KW ecotypes: "
+            + ", ".join(
+                f"{ecotype}={count:,}"
+                for ecotype, count in kw_ecotype_counts.items()
+            )
+        )
     print(f"Target SNR:            {args.snr_db_min:g}..{args.snr_db_max:g} dB")
     print(f"Foreground mask:       {args.foreground_mask_method}")
     if args.foreground_mask_method == "pca_percentile":
@@ -844,15 +972,20 @@ def main() -> int:
     failures: Counter[str] = Counter()
     started = time.monotonic()
     try:
-        for mixture_index, label in enumerate(schedule):
+        for mixture_index, (label, target_ecotype) in enumerate(schedule):
             if mixture_index in completed:
                 continue
             rng = np.random.default_rng(np.random.SeedSequence([args.seed, mixture_index]))
-            donor_pool = donors[label]
+            if label == "KW" and target_ecotype:
+                donor_pool = kw_ecotype_pools[target_ecotype]
+                donor_sampler = kw_ecotype_samplers[target_ecotype]
+            else:
+                donor_pool = donors[label]
+                donor_sampler = donor_samplers[label]
             success = False
             for attempt in range(1, args.max_attempts_per_mixture + 1):
                 try:
-                    donor = sample_row(donor_pool, donor_samplers[label], rng)
+                    donor = sample_row(donor_pool, donor_sampler, rng)
                     eligible_backgrounds, background_sampler = background_pool_and_sampler(donor)
                     background = sample_row(eligible_backgrounds, background_sampler, rng)
                     if clean(background.get("source_recording_id")) == clean(donor.get("source_recording_id")):
@@ -890,15 +1023,35 @@ def main() -> int:
                             args.foreground_mask_method,
                         )
                     )
-                    audit.append({"mixture_index": mixture_index, "label": label, "attempt": attempt, "status": "saved", "filename": filename})
+                    audit.append({
+                        "mixture_index": mixture_index,
+                        "label": label,
+                        "target_ecotype": target_ecotype,
+                        "attempt": attempt,
+                        "status": "saved",
+                        "filename": filename,
+                    })
                     success = True
                     break
                 except Exception as error:
                     reason = f"{type(error).__name__}: {error}"
                     failures[reason] += 1
-                    audit.append({"mixture_index": mixture_index, "label": label, "attempt": attempt, "status": "retry", "reason": reason})
+                    audit.append({
+                        "mixture_index": mixture_index,
+                        "label": label,
+                        "target_ecotype": target_ecotype,
+                        "attempt": attempt,
+                        "status": "retry",
+                        "reason": reason,
+                    })
             if not success:
-                audit.append({"mixture_index": mixture_index, "label": label, "status": "failed", "reason": "maximum_attempts_exhausted"})
+                audit.append({
+                    "mixture_index": mixture_index,
+                    "label": label,
+                    "target_ecotype": target_ecotype,
+                    "status": "failed",
+                    "reason": "maximum_attempts_exhausted",
+                })
             if (mixture_index + 1) % args.checkpoint_every == 0:
                 pd.DataFrame(rows).to_csv(manifest_path, index=False)
                 pd.DataFrame(audit).to_csv(audit_path, index=False)
@@ -912,6 +1065,42 @@ def main() -> int:
     pd.DataFrame(rows).to_csv(manifest_path, index=False)
     pd.DataFrame(audit).to_csv(audit_path, index=False)
     write_balance_report(rows, balance_path)
+    saved_frame = pd.DataFrame(rows)
+    ecotype_report_rows: list[dict[str, Any]] = []
+    if "KW" in donors:
+        for ecotype in kw_ecotypes:
+            donor_subset = donors["KW"].loc[
+                donors["KW"]["clean_ecotype"].map(clean).eq(ecotype)
+            ]
+            if saved_frame.empty:
+                saved_subset = saved_frame
+            else:
+                saved_subset = saved_frame.loc[
+                    saved_frame["model_source_label"].map(clean).eq("KW")
+                    & saved_frame["clean_ecotype"].map(clean).eq(ecotype)
+                ]
+            ecotype_report_rows.append(
+                {
+                    "ecotype": ecotype,
+                    "eligible_donor_clips": len(donor_subset),
+                    "eligible_remote_donor_clips": int(
+                        donor_subset["_is_remote"].sum()
+                    ),
+                    "requested_mixtures": kw_ecotype_counts.get(ecotype, ""),
+                    "saved_mixtures": len(saved_subset),
+                    "unique_donor_recordings": (
+                        saved_subset["donor_source_recording_id"].nunique()
+                        if not saved_subset.empty
+                        else 0
+                    ),
+                    "unique_donor_providers": (
+                        saved_subset["donor_provider"].nunique()
+                        if not saved_subset.empty
+                        else 0
+                    ),
+                }
+            )
+    pd.DataFrame(ecotype_report_rows).to_csv(ecotype_balance_path, index=False)
     write_metadata(
         output_dir,
         args.kaggle_dataset_id,
@@ -933,7 +1122,16 @@ def main() -> int:
         "ambient_backgrounds": len(backgrounds),
         "ambient_remote_backgrounds": remote_background_count,
         "requested_label_counts": counts,
+        "kw_ecotype_sampling": args.kw_ecotype_sampling,
+        "requested_kw_ecotype_counts": kw_ecotype_counts,
         "saved_label_counts": dict(Counter(clean(row.get("model_source_label")) for row in rows)),
+        "saved_kw_ecotype_counts": dict(
+            Counter(
+                clean(row.get("clean_ecotype"))
+                for row in rows
+                if clean(row.get("model_source_label")) == "KW"
+            )
+        ),
         "donor_provider_counts": dict(Counter(clean(row.get("donor_provider")) for row in rows)),
         "background_provider_counts": dict(Counter(clean(row.get("background_provider")) for row in rows)),
         "donor_dataset_counts": dict(Counter(clean(row.get("donor_dataset")) for row in rows)),
@@ -954,6 +1152,7 @@ def main() -> int:
     print(f"Trainer manifest:      {manifest_path}")
     print(f"Audit:                 {audit_path}")
     print(f"Sampling balance:      {balance_path}")
+    print(f"KW ecotype balance:    {ecotype_balance_path}")
     print("This is a generated-only manifest; keep the original shard datasets attached during training.")
     if args.publish_action == "create":
         subprocess.run(["kaggle", "datasets", "create", "-p", str(output_dir), "--dir-mode", "zip"], check=True)

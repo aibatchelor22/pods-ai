@@ -549,6 +549,18 @@ class MultispeciesCetaceanModel(nn.Module):
         )
 
 
+class FrozenAstEmbeddingExtractor(nn.Module):
+    """Return pooled AST embeddings in a DataParallel-friendly tensor form."""
+
+    def __init__(self, ast: nn.Module) -> None:
+        super().__init__()
+        self.ast = ast
+
+    def forward(self, input_values: torch.Tensor) -> torch.Tensor:
+        output = self.ast(input_values=input_values, return_dict=True)
+        return MultispeciesCetaceanModel.pool(output.last_hidden_state)
+
+
 LEGACY_AST_KEY_REPLACEMENTS = (
     ("ast.encoder.layer.", "ast.encoder.layers."),
     (".attention.attention.query.", ".attention.q_proj."),
@@ -938,6 +950,12 @@ REMOTE_MARKER = re.compile(r"(^|[\\/_-])remote([\\/_-]|$)", re.IGNORECASE)
 def direct_remote_reason(row: dict[str, Any], manifest: Path) -> str:
     if clean(row.get("is_remote")) and bool_value(row.get("is_remote")):
         return "is_remote"
+    if clean(row.get("donor_is_remote")) and bool_value(row.get("donor_is_remote")):
+        return "donor_is_remote"
+    if clean(row.get("background_is_remote")) and bool_value(
+        row.get("background_is_remote")
+    ):
+        return "background_is_remote"
     if clean(row.get("extraction_mode")).casefold() == "remote_seek":
         return "extraction_mode"
     for column in ("shard_id", "storage_key", "kaggle_dataset_id"):
@@ -1007,6 +1025,10 @@ def remote_background_reason(
     """
     clip_kind = clean(row.get("clip_kind")).casefold()
     source_id = clean(row.get("source_recording_id"))
+    if clean(row.get("background_is_remote")) and bool_value(
+        row.get("background_is_remote")
+    ):
+        return "synthetic_remote_background"
     if clip_kind == "background" and (
         source_id in remote_recording_ids or direct_remote_reason(row, manifest)
     ):
@@ -1363,6 +1385,7 @@ def extract_embeddings(
     signature: dict[str, Any],
     batch_size: int,
     workers: int,
+    multi_gpu: bool,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     embedding_path, label_path, metadata_path = cache_paths(cache_dir, split)
     hidden_size = int(model.config.hidden_size)
@@ -1385,7 +1408,15 @@ def extract_embeddings(
         persistent_workers=workers > 0,
     )
     offset = 0
-    model.eval()
+    extractor: nn.Module = FrozenAstEmbeddingExtractor(model.ast).to(device)
+    if multi_gpu and device.type == "cuda" and torch.cuda.device_count() > 1:
+        device_ids = list(range(torch.cuda.device_count()))
+        extractor = nn.DataParallel(extractor, device_ids=device_ids)
+        print(
+            f"Using DataParallel across {len(device_ids)} GPUs for frozen "
+            "embedding extraction"
+        )
+    extractor.eval()
     print(f"Extracting {split} embeddings: {len(dataset):,} clips")
     with torch.inference_mode():
         for batch_index, batch in enumerate(loader, start=1):
@@ -1393,8 +1424,7 @@ def extract_embeddings(
             with torch.autocast(
                 device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"
             ):
-                output = model.ast(input_values=values, return_dict=True)
-                pooled = model.pool(output.last_hidden_state)
+                pooled = extractor(values)
             count = len(values)
             embeddings[offset : offset + count] = pooled.float().cpu().numpy()
             trigger[offset : offset + count] = batch["trigger_labels"].numpy()
@@ -2439,7 +2469,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Use all visible CUDA GPUs with PyTorch DataParallel during full-backbone "
-            "training. This has no effect in --freeze-backbone mode."
+            "training and frozen-backbone embedding extraction."
         ),
     )
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -2955,12 +2985,14 @@ def main() -> int:
         if train_cache is None:
             train_cache = extract_embeddings(
                 "train", train_dataset, model, validation_collator, device, cache_dir,
-                train_signature, args.embedding_batch_size, args.preprocessing_workers
+                train_signature, args.embedding_batch_size, args.preprocessing_workers,
+                args.multi_gpu,
             )
         if val_cache is None:
             val_cache = extract_embeddings(
                 "validation", val_dataset, model, validation_collator, device, cache_dir,
-                val_signature, args.embedding_batch_size, args.preprocessing_workers
+                val_signature, args.embedding_batch_size, args.preprocessing_workers,
+                args.multi_gpu,
             )
         train_embeddings, train_labels = train_cache
         val_embeddings, val_labels = val_cache
