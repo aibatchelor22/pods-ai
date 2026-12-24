@@ -260,7 +260,8 @@ def randomized_low_rank_reconstruction(centered: np.ndarray, rank: int) -> np.nd
 
 
 def annotation_geometry(
-    row: pd.Series, clip_seconds: float, sample_rate: int, frequency_margin_hz: float
+    row: pd.Series, clip_seconds: float, sample_rate: int, frequency_margin_hz: float,
+    *, orcasound_srkw_fallback: bool = False,
 ) -> tuple[float, float, float, float]:
     clip_start = number(row.get("actual_clip_start_sec"))
     if not math.isfinite(clip_start):
@@ -271,6 +272,16 @@ def annotation_geometry(
     event_end = number(row.get("FileEndSec"))
     low_hz = number(row.get("LowFreqHz"))
     high_hz = number(row.get("HighFreqHz"))
+    use_fallback = (
+        orcasound_srkw_fallback
+        and clean(row.get("Provider")).casefold() == "orcasound"
+        and clean(row.get("clean_ecotype")) == "SRKW"
+        and not math.isfinite(low_hz)
+        and not math.isfinite(high_hz)
+    )
+    if use_fallback:
+        low_hz, high_hz = 300.0, 7900.0
+        frequency_margin_hz = 0.0
     if not all(math.isfinite(value) for value in (clip_start, event_start, event_end, low_hz, high_hz)):
         raise ValueError("missing_annotation_geometry")
     relative_start = max(0.0, event_start - clip_start)
@@ -419,12 +430,43 @@ def make_mixture(
     }
 
 
-def discover_rows(roots: list[Path], manifest_name: str) -> tuple[pd.DataFrame, list[Path]]:
+def input_dataset_id(path: Path, roots: list[Path]) -> str:
+    """Infer the Kaggle owner/slug containing a discovered manifest."""
+    resolved = path.resolve()
+    parts = resolved.parts
+    lowered = [part.casefold() for part in parts]
+    for index in range(len(parts) - 1):
+        if lowered[index] != "input":
+            continue
+        if index + 3 < len(parts) and lowered[index + 1] == "datasets":
+            return f"{parts[index + 2]}/{parts[index + 3]}"
+        if index + 1 < len(parts):
+            return parts[index + 1]
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve())
+        except ValueError:
+            continue
+        return f"local:{root.resolve().name}"
+    return "local:unresolved"
+
+
+def discover_rows(
+    roots: list[Path],
+    manifest_name: str,
+    input_dataset_pattern: re.Pattern[str] | None,
+) -> tuple[pd.DataFrame, list[Path]]:
     manifests = sorted({path.resolve() for root in roots for path in root.rglob(manifest_name)})
     if not manifests:
         raise FileNotFoundError(f"No {manifest_name} files below {roots}")
     frames: list[pd.DataFrame] = []
+    used_manifests: list[Path] = []
     for manifest in manifests:
+        dataset_id = input_dataset_id(manifest, roots)
+        if input_dataset_pattern is not None and not input_dataset_pattern.fullmatch(
+            dataset_id
+        ):
+            continue
         frame = pd.read_csv(manifest, low_memory=False)
         required = {
             "clip_id", "clip_kind", "split", "model_source_label", "archive_path",
@@ -438,15 +480,17 @@ def discover_rows(roots: list[Path], manifest_name: str) -> tuple[pd.DataFrame, 
             continue
         frame["_manifest_path"] = str(manifest)
         frame["_manifest_dir"] = str(manifest.parent)
+        frame["_input_dataset_id"] = dataset_id
         frames.append(frame)
+        used_manifests.append(manifest)
     if not frames:
-        raise ValueError("No training rows were found")
+        raise ValueError("No training rows were found after input dataset filtering")
     result = pd.concat(frames, ignore_index=True, sort=False)
     duplicated = result["clip_id"].astype(str).duplicated(keep=False)
     if duplicated.any():
         examples = result.loc[duplicated, "clip_id"].astype(str).head(5).tolist()
         raise ValueError(f"Duplicate clip_id values across input shards: {examples}")
-    return result, manifests
+    return result, used_manifests
 
 
 def remote_row_mask(frame: pd.DataFrame) -> pd.Series:
@@ -547,6 +591,12 @@ def output_row(
         "FileEndSec": metrics["mixed_event_end_sec"],
         "LowFreqHz": low_hz,
         "HighFreqHz": high_hz,
+        "mixture_frequency_bounds_source": (
+            "orcasound_srkw_fallback"
+            if not math.isfinite(number(donor.get("LowFreqHz")))
+            and not math.isfinite(number(donor.get("HighFreqHz")))
+            else "donor_annotation"
+        ),
         "target_sample_rate": sample_rate,
         "target_sample_count": sample_count,
         "Generated": "TRUE",
@@ -651,6 +701,15 @@ def parse_args() -> argparse.Namespace:
         help="Root searched recursively; repeatable (default: /kaggle/input).",
     )
     parser.add_argument("--manifest-name", default=MANIFEST_NAME)
+    parser.add_argument(
+        "--input-dataset-id-regex",
+        default=None,
+        help=(
+            "Optional full-match regular expression for discovered Kaggle owner/slug "
+            "identities. Use this to prevent older shards or mixture datasets under "
+            "/kaggle/input from entering the donor/background pools."
+        ),
+    )
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--output-manifest", default=None)
     parser.add_argument("--overlap-audit-csv", default=None)
@@ -682,6 +741,13 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--domain-columns", default="Provider,Dataset")
+    parser.add_argument(
+        "--orcasound-srkw-count", type=int, default=0,
+        help=(
+            "Reserve this many of the balanced SRKW mixtures for OrcaSound donors. "
+            "Use 300–7900 Hz for those donors when both frequency bounds are missing."
+        ),
+    )
     parser.add_argument("--require-different-domain", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--sampling-mode",
@@ -774,7 +840,16 @@ def main() -> int:
     balance_path = output_dir / "sampling_balance_report.csv"
     ecotype_balance_path = output_dir / "kw_ecotype_balance_report.csv"
 
-    frame, manifests = discover_rows(roots, args.manifest_name)
+    input_dataset_pattern = (
+        re.compile(args.input_dataset_id_regex)
+        if args.input_dataset_id_regex
+        else None
+    )
+    frame, manifests = discover_rows(
+        roots,
+        args.manifest_name,
+        input_dataset_pattern,
+    )
     excluded_remote_rows = 0
     if args.exclude_remote_data:
         frame, excluded_remote_rows = exclude_remote_rows(frame)
@@ -801,7 +876,7 @@ def main() -> int:
     if len(set(kw_ecotypes)) != len(kw_ecotypes):
         raise ValueError("--kw-ecotypes must not contain duplicates")
     kw_ecotype_counts: dict[str, int] = {}
-    schedule: list[tuple[str, str]] = []
+    schedule: list[tuple[str, str, str]] = []
     for label, count in counts.items():
         if label == "KW" and count and args.kw_ecotype_sampling == "balanced":
             kw_ecotype_counts = parse_named_counts(
@@ -811,12 +886,22 @@ def main() -> int:
                 "--kw-ecotype-counts",
             )
             schedule.extend(
-                (label, ecotype)
+                (label, ecotype, "")
                 for ecotype, ecotype_count in kw_ecotype_counts.items()
                 for _ in range(ecotype_count)
             )
         else:
-            schedule.extend((label, "") for _ in range(count))
+            schedule.extend((label, "", "") for _ in range(count))
+    requested_orcasound = args.orcasound_srkw_count
+    srkw_total = kw_ecotype_counts.get("SRKW", 0)
+    if not 0 <= requested_orcasound <= srkw_total:
+        raise ValueError("--orcasound-srkw-count must fit within the balanced SRKW allocation")
+    if requested_orcasound:
+        remaining = requested_orcasound
+        for index, (label, ecotype, _) in enumerate(schedule):
+            if ecotype == "SRKW":
+                schedule[index] = (label, ecotype, "orcasound" if remaining else "other")
+                remaining = max(0, remaining - 1)
     np.random.default_rng(args.seed).shuffle(schedule)
     domains = comma_values(args.domain_columns)
     missing_domains = set(domains) - set(frame.columns)
@@ -916,6 +1001,32 @@ def main() -> int:
         ]
         kw_ecotype_pools[ecotype] = pool
         kw_ecotype_samplers[ecotype] = HierarchicalSampler(pool) if balanced else None
+
+    srkw_pools: dict[str, tuple[pd.DataFrame, HierarchicalSampler | None]] = {}
+    if requested_orcasound:
+        pool = kw_ecotype_pools["SRKW"]
+        is_orcasound = pool["_provider_key"].str.casefold().eq("orcasound")
+        eligible_indices = []
+        for index, donor in pool.loc[is_orcasound].iterrows():
+            try:
+                annotation_geometry(
+                    donor, args.clip_seconds, args.sample_rate, args.frequency_margin_hz,
+                    orcasound_srkw_fallback=True,
+                )
+            except ValueError:
+                continue
+            eligible_indices.append(index)
+        for role, subset, quota in (
+            ("orcasound", pool.loc[eligible_indices], requested_orcasound),
+            ("other", pool.loc[~is_orcasound], srkw_total - requested_orcasound),
+        ):
+            if not quota:
+                continue
+            if subset.empty:
+                raise ValueError(f"No eligible {role} SRKW donors for the requested quota")
+            srkw_pools[role] = (subset, HierarchicalSampler(subset) if balanced else None)
+        print(f"OrcaSound SRKW requested: {requested_orcasound:,}/{srkw_total:,}")
+        print(f"OrcaSound SRKW donors with usable geometry: {len(eligible_indices):,}")
     # With cross-domain mixing there are normally only a modest number of
     # provider/dataset domains. Build each eligible background hierarchy once
     # and reuse it instead of filtering the full table for every mixture.
@@ -941,6 +1052,17 @@ def main() -> int:
         existing = pd.read_csv(manifest_path, low_memory=False)
         rows = existing.to_dict("records")
         completed = set(existing["mixture_index"].dropna().astype(int)) if "mixture_index" in existing else set()
+        if requested_orcasound:
+            for row in rows:
+                index = int(row["mixture_index"])
+                label, ecotype, role = schedule[index]
+                provider = clean(row.get("donor_provider")).casefold()
+                if (
+                    clean(row.get("model_source_label")) != label
+                    or clean(row.get("clean_ecotype")) != ecotype
+                    or (role and (provider == "orcasound") != (role == "orcasound"))
+                ):
+                    raise ValueError("Existing manifest does not match the new schedule. Use a new output directory.")
     if audit_path.is_file() and not args.no_resume:
         audit = pd.read_csv(audit_path, low_memory=False).to_dict("records")
 
@@ -972,11 +1094,13 @@ def main() -> int:
     failures: Counter[str] = Counter()
     started = time.monotonic()
     try:
-        for mixture_index, (label, target_ecotype) in enumerate(schedule):
+        for mixture_index, (label, target_ecotype, provider_role) in enumerate(schedule):
             if mixture_index in completed:
                 continue
             rng = np.random.default_rng(np.random.SeedSequence([args.seed, mixture_index]))
-            if label == "KW" and target_ecotype:
+            if provider_role:
+                donor_pool, donor_sampler = srkw_pools[provider_role]
+            elif label == "KW" and target_ecotype:
                 donor_pool = kw_ecotype_pools[target_ecotype]
                 donor_sampler = kw_ecotype_samplers[target_ecotype]
             else:
@@ -993,7 +1117,8 @@ def main() -> int:
                     donor_audio = reader.load(donor)
                     background_audio = reader.load(background)
                     event_start, event_end, low_hz, high_hz = annotation_geometry(
-                        donor, args.clip_seconds, args.sample_rate, args.frequency_margin_hz
+                        donor, args.clip_seconds, args.sample_rate, args.frequency_margin_hz,
+                        orcasound_srkw_fallback=provider_role == "orcasound",
                     )
                     signal, offset_start, offset_end = isolate_vocalization(
                         donor_audio, args.sample_rate, event_start, event_end, low_hz, high_hz,
@@ -1124,6 +1249,12 @@ def main() -> int:
         "requested_label_counts": counts,
         "kw_ecotype_sampling": args.kw_ecotype_sampling,
         "requested_kw_ecotype_counts": kw_ecotype_counts,
+        "requested_orcasound_srkw_mixtures": requested_orcasound,
+        "saved_orcasound_srkw_mixtures": sum(
+            clean(row.get("donor_provider")).casefold() == "orcasound"
+            and clean(row.get("clean_ecotype")) == "SRKW"
+            for row in rows
+        ),
         "saved_label_counts": dict(Counter(clean(row.get("model_source_label")) for row in rows)),
         "saved_kw_ecotype_counts": dict(
             Counter(
@@ -1154,6 +1285,12 @@ def main() -> int:
     print(f"Sampling balance:      {balance_path}")
     print(f"KW ecotype balance:    {ecotype_balance_path}")
     print("This is a generated-only manifest; keep the original shard datasets attached during training.")
+    if summary["saved_orcasound_srkw_mixtures"] < requested_orcasound:
+        raise RuntimeError(
+            f"Saved {summary['saved_orcasound_srkw_mixtures']:,} of "
+            f"{requested_orcasound:,} requested OrcaSound SRKW mixtures. "
+            "Review the generation audit before publishing."
+        )
     if args.publish_action == "create":
         subprocess.run(["kaggle", "datasets", "create", "-p", str(output_dir), "--dir-mode", "zip"], check=True)
     elif args.publish_action == "version":
