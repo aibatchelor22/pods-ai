@@ -4,18 +4,20 @@
 import argparse
 from collections import Counter
 import csv
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from functools import lru_cache
 from importlib import import_module
 import json
-from math import prod
+from math import isfinite, prod
 from pathlib import Path
 import random
 import re
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import urlopen
 
 
@@ -23,6 +25,9 @@ WHALES = ('humpback', 'resident', 'transient')
 BACKGROUND = 'other/background'
 LABELS = (*WHALES, BACKGROUND)
 HEADS = ('trigger', 'source', 'ecotype')
+HLS_BUCKET = 'audio-orcasound-net'
+HLS_HOST = 's3-us-west-2.amazonaws.com'
+HLS_TOLERANCE = 0.001001
 
 GRID = {
     'trigger_threshold': (0.15, 0.20, 0.25, 0.40, 0.50, 0.65, 0.80, 0.90, 0.95),
@@ -121,7 +126,118 @@ def load_validation(path, wav_dir, expected_clips):
     return validation
 
 
-def download_audio(row, repo):
+@dataclass
+class HLSSegment:
+    start: float
+    duration: float
+    url: str
+    gap: bool
+
+
+@lru_cache(maxsize=None)
+def hls_folders(node):
+    import boto3
+    from botocore import UNSIGNED
+    from botocore.config import Config
+
+    client = boto3.client('s3', region_name='us-west-2', config=Config(signature_version=UNSIGNED))
+    prefix = f'{node}/hls/'
+    pages = client.get_paginator('list_objects_v2').paginate(
+        Bucket=HLS_BUCKET, Prefix=prefix, Delimiter='/',
+    )
+    names = [entry['Prefix'][len(prefix):].rstrip('/')
+             for page in pages for entry in page.get('CommonPrefixes', ())]
+    return sorted((int(name) for name in names if name.isascii() and name.isdecimal()), reverse=True)
+
+
+def hls_interval(playlist, folder, start, end):
+    # Match Orcasound's HLS clock: use program timestamps when available,
+    # otherwise the first audio segment begins two seconds after the folder epoch.
+    cursor = folder + 2.0
+    elapsed = 0.0
+    for segment in playlist.segments:
+        if segment.discontinuity:
+            break
+        stamp = segment.program_date_time or segment.current_program_date_time
+        if stamp is not None:
+            if stamp.utcoffset() is None:
+                return []
+            cursor = stamp.timestamp() - elapsed
+            break
+        if not isfinite(segment.duration) or segment.duration <= 0:
+            return []
+        elapsed += segment.duration
+
+    selected = []
+    for segment in playlist.segments:
+        if segment.discontinuity and segment.program_date_time is None:
+            break
+        stamp = segment.program_date_time or segment.current_program_date_time
+        if stamp is not None:
+            if stamp.utcoffset() is None:
+                return []
+            cursor = stamp.timestamp()
+        if not isfinite(segment.duration) or segment.duration <= 0:
+            return []
+        if cursor < end and cursor + segment.duration > start:
+            selected.append(HLSSegment(cursor, segment.duration, segment.absolute_uri, bool(segment.gap_tag)))
+        cursor += segment.duration
+
+    if (not selected or selected[0].start > start + HLS_TOLERANCE
+            or selected[-1].start + selected[-1].duration < end - HLS_TOLERANCE
+            or any(segment.gap for segment in selected)
+            or any(abs(a.start + a.duration - b.start) > HLS_TOLERANCE
+                   for a, b in zip(selected, selected[1:]))):
+        return []
+    return selected
+
+
+def download_hls_window(node, start, staged):
+    import m3u8
+    import requests
+
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg is None:
+        raise RuntimeError('The Orcasound HLS downloader requires the ffmpeg executable.')
+    start_sec = start.timestamp()
+    end_sec = start_sec + 60
+    prefix = f'/{HLS_BUCKET}/{node}/hls/'
+    combined = staged.with_suffix('.ts')
+    with requests.Session() as session:
+        for folder in hls_folders(node):
+            if not start_sec - 86401 <= folder < end_sec:
+                continue
+            playlist_url = f'https://{HLS_HOST}{prefix}{folder}/live.m3u8'
+            response = session.get(playlist_url, timeout=30)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            segments = hls_interval(m3u8.loads(response.text, uri=playlist_url), folder, start_sec, end_sec)
+            if not segments:
+                continue
+            with combined.open('wb') as output:
+                for segment in segments:
+                    uri = urlparse(segment.url)
+                    path = unquote(uri.path)
+                    if (uri.scheme != 'https' or uri.netloc != HLS_HOST
+                            or not path.startswith(f'{prefix}{folder}/') or '..' in path.split('/')):
+                        raise ValueError(f'Unexpected Orcasound HLS segment URL: {segment.url}')
+                    with session.get(segment.url, stream=True, timeout=60, allow_redirects=False) as audio:
+                        audio.raise_for_status()
+                        if audio.status_code != 200:
+                            raise RuntimeError(f'Unexpected segment HTTP status {audio.status_code}')
+                        for chunk in audio.iter_content(256 * 1024):
+                            output.write(chunk)
+            subprocess.run([
+                ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
+                '-ss', f'{max(0, start_sec - segments[0].start):.9f}', '-i', str(combined),
+                '-t', '60', '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '1', str(staged),
+            ], check=True)
+            return
+    raise RuntimeError(f'Orcasound archive has no continuous 60s window for {node} from {start.isoformat()}')
+
+
+def download_audio(row):
     import soundfile as sf
 
     wav = row['wav_path']
@@ -138,17 +254,10 @@ def download_audio(row, repo):
             start = datetime.fromisoformat(row['window_start_utc'].replace('Z', '+00:00'))
             if start.utcoffset() is None:
                 raise ValueError(f'Missing UTC offset for {row["selection_id"]}')
-            audio_module = 'lib.audio_utils' if (repo / 'lib/audio_utils.py').is_file() else 'audio_utils'
-            fetch = getattr(import_module(audio_module), 'download_audio_from_start_utc', None)
-            if fetch is None:
-                raise RuntimeError('This checkout lacks download_audio_from_start_utc. Supply the staged 60s WAVs.')
             node = row['NodeName'].replace('-', '_')
             if not node.startswith('rpi_'):
                 node = 'rpi_' + node
-            downloaded = fetch(node, start, directory, 60)
-            if not downloaded:
-                raise RuntimeError(f'No HLS audio for {node} at {start.isoformat()}')
-            staged = Path(downloaded)
+            download_hls_window(node, start, staged)
         check_audio(sf, staged, row['source_kind'])
         staged.replace(wav)
 
@@ -166,14 +275,14 @@ def check_audio(sf, wav, source_kind):
     return duration
 
 
-def prepare_audio(rows, args, repo):
+def prepare_audio(rows, args):
     import soundfile as sf
 
     for index, row in enumerate(rows, 1):
         path = row['wav_path']
         if not path.is_file() and args.download_missing_audio:
             print(f'Downloading {index}/{len(rows)}: {path.name}', flush=True)
-            download_audio(row, repo)
+            download_audio(row)
     missing = [str(row['wav_path']) for row in rows if not row['wav_path'].is_file()]
     if missing:
         raise FileNotFoundError(f'{len(missing)} validation WAVs missing. Examples:\n' + '\n'.join(missing[:8]))
@@ -375,7 +484,7 @@ def main():
     models = parse_models(args.models) if args.models else []
     args.output_dir.mkdir(parents=True, exist_ok=True)
     rows = load_validation(args.selection_audit, args.wav_dir, args.expected_clips)
-    prepare_audio(rows, args, repo)
+    prepare_audio(rows, args)
     write_csv(args.output_dir / 'validation_inventory.csv', rows)
     if args.prepare_audio_only:
         print(f'All {len(rows)} validation WAVs ready in {args.wav_dir}')
