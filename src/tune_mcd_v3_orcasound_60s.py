@@ -155,9 +155,15 @@ def download_audio(row, repo):
 
 def check_audio(sf, wav, source_kind):
     duration = sf.info(wav).duration
-    tolerance = 2 if source_kind == 'dclde_full_recording' else 0.25
-    if abs(duration - 60) > tolerance:
-        raise ValueError(f'{wav} has duration {duration:.2f}s, expected approximately 60s')
+    if source_kind == 'dclde_full_recording':
+        # The curated V3 source inventory includes nominal 60s DCLDE
+        # recordings as short as 52.37s. Use the complete source WAV as-is.
+        minimum, maximum = 50.0, 62.0
+    else:
+        minimum, maximum = 59.75, 60.25
+    if not minimum <= duration <= maximum:
+        raise ValueError(f'{wav} has duration {duration:.2f}s, expected {minimum:g}–{maximum:g}s')
+    return duration
 
 
 def prepare_audio(rows, args, repo):
@@ -172,7 +178,7 @@ def prepare_audio(rows, args, repo):
     if missing:
         raise FileNotFoundError(f'{len(missing)} validation WAVs missing. Examples:\n' + '\n'.join(missing[:8]))
     for row in rows:
-        check_audio(sf, row['wav_path'], row['source_kind'])
+        row['wav_duration_seconds'] = check_audio(sf, row['wav_path'], row['source_kind'])
 
 
 def load_backend(repo):
