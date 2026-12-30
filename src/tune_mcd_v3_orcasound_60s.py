@@ -4,7 +4,7 @@
 import argparse
 from collections import Counter
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from importlib import import_module
@@ -25,6 +25,7 @@ WHALES = ('humpback', 'resident', 'transient')
 BACKGROUND = 'other/background'
 LABELS = (*WHALES, BACKGROUND)
 HEADS = ('trigger', 'source', 'ecotype')
+AGGREGATION_MODES = ('current', 'shared-cutoff', 'event-voting')
 HLS_BUCKET = 'audio-orcasound-net'
 HLS_HOST = 's3-us-west-2.amazonaws.com'
 HLS_TOLERANCE = 0.001001
@@ -62,6 +63,9 @@ def parse_args():
     parser.add_argument('--device', help='For example cuda:0 or cpu')
     parser.add_argument('--max-grid-runs', type=int, default=4000,
                         help='Maximum number of threshold combinations per model')
+    parser.add_argument('--aggregation-modes', nargs='+', choices=AGGREGATION_MODES,
+                        default=AGGREGATION_MODES,
+                        help='Aggregation rules to compare on the same window probabilities')
     parser.add_argument('--cv-folds', type=int, default=5, help='Session-grouped folds, or 0 to disable')
     parser.add_argument('--seed', type=int, default=401)
     args = parser.parse_args()
@@ -392,6 +396,48 @@ def score_grid(backend, configs, probabilities, np):
         yield np.column_stack([whale_calls, ~whale_calls.any(axis=1)])
 
 
+def shared_cutoff_configs(baseline):
+    # Keep the checkpoint's gates, score formula and window counts fixed.
+    return [replace(baseline, **{f'{label}_threshold': cutoff for label in WHALES})
+            for cutoff in (0.0, 0.02, *(step / 20 for step in range(1, 20)), 1.0)]
+
+
+def event_votes(eligible_scores, cutoff, np):
+    """Count one vote per class per pair of adjacent positive windows."""
+    winners = eligible_scores.argmax(axis=1)
+    positive = eligible_scores.max(axis=1) >= cutoff
+    votes = np.zeros(len(WHALES), dtype=int)
+    seen = set()
+    run_length = 0
+    for winner, is_positive in zip(winners, positive):
+        if not is_positive:
+            run_length = 0
+            continue
+        if run_length % 2 == 0:
+            seen.clear()
+        if winner not in seen:
+            votes[winner] += 1
+            seen.add(winner)
+        run_length += 1
+    required = min(2, (len(positive) + 9) // 10)
+    return votes >= required
+
+
+def score_event_grid(backend, configs, probabilities, np):
+    # Use MCD scores and gates, then apply PODS-AI-style event grouping.
+    # PODS-AI itself uses a different confidence score and local classifier.
+    eligible = []
+    for parts in probabilities:
+        scores, gates = backend.score_windows(parts, configs[0])
+        eligible.append(np.column_stack([
+            np.where(gates[label], scores[label], -np.inf) for label in WHALES
+        ]))
+    for config in configs:
+        whale_calls = np.array([event_votes(values, config.humpback_threshold, np)
+                                for values in eligible])
+        yield np.column_stack([whale_calls, ~whale_calls.any(axis=1)])
+
+
 def metrics(actual, predicted, np):
     tp = (actual & predicted).sum(axis=-2)
     denom = actual.sum(axis=-2) + predicted.sum(axis=-2)
@@ -430,22 +476,51 @@ def tune_model(backend, predictor_class, model, rows, actual, partitions, args, 
     del predictor
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    configs = list(make_configs(backend, baseline, args.max_grid_runs, args.seed))
-    predictions = np.stack(list(score_grid(backend, configs, probabilities, np)))
+    baseline_calls = next(score_grid(backend, [baseline], probabilities, np))
+    baseline_whale, _, _ = metrics(actual, baseline_calls, np)
+    summaries = []
+    for mode in dict.fromkeys(args.aggregation_modes):
+        configs = (list(make_configs(backend, baseline, args.max_grid_runs, args.seed))
+                   if mode == 'current' else shared_cutoff_configs(baseline))
+        scorer = score_event_grid if mode == 'event-voting' else score_grid
+        predictions = np.stack(list(scorer(backend, configs, probabilities, np)))
+        summaries.append(summarize_mode(backend, mode, configs, predictions, probabilities,
+                                       actual, partitions, rows, model, model_directory,
+                                       modes, baseline_whale, args, np))
+    return summaries
+
+
+def summarize_mode(backend, mode, configs, predictions, probabilities, actual, partitions,
+                   rows, model, model_directory, modes, baseline_whale, args, np):
+    name, checkpoint, revision = model
     winner = select_config(actual, predictions, np)
     best_calls = predictions[winner]
     # Newer backends expose the complete deployment label set. Check that the
     # vectorized grid agrees before exporting the chosen configuration.
-    for parts, calls in zip(probabilities, best_calls):
-        labels = backend.aggregate_probabilities(parts, configs[winner]).get('global_labels')
-        if labels is not None and set(labels) != {label for label, yes in zip(WHALES, calls) if yes}:
-            raise RuntimeError('Tuned label sets disagree with the backend aggregation')
+    if mode != 'event-voting':
+        for parts, calls in zip(probabilities, best_calls):
+            labels = backend.aggregate_probabilities(parts, configs[winner]).get('global_labels')
+            if labels is not None and set(labels) != {label for label, yes in zip(WHALES, calls) if yes}:
+                raise RuntimeError('Tuned label sets disagree with the backend aggregation')
     model_out = args.output_dir / name
+    if mode != 'current':
+        model_out /= mode
     model_out.mkdir(parents=True, exist_ok=True)
-    config_path = model_out / 'selected_aggregation_config.json'
-    write_json(config_path, asdict(configs[winner]))
+    config = asdict(configs[winner])
+    if mode == 'event-voting':
+        config_path = model_out / 'selected_event_voting_settings.json'
+        write_json(config_path, {
+            'aggregation_mode': mode,
+            'shared_cutoff': config['humpback_threshold'],
+            'window_score_config': config,
+            'max_adjacent_windows_per_event': 2,
+            'windows_per_required_event': 10,
+            'max_required_events': 2,
+        })
+    else:
+        config_path = model_out / 'selected_aggregation_config.json'
+        write_json(config_path, config)
     whale, overall, per_class = metrics(actual, best_calls, np)
-    baseline_whale, _, _ = metrics(actual, predictions[0], np)
     cv_whale, cv_all = None, None
     if partitions:
         oof = np.zeros_like(actual)
@@ -461,6 +536,9 @@ def tune_model(backend, predictor_class, model, rows, actual, partitions, args, 
     ])
     summary = {
         'model': name, 'checkpoint': checkpoint, 'revision': revision, 'model_directory': model_directory,
+        'aggregation_mode': mode,
+        'compare_models_compatible': mode != 'event-voting',
+        'shared_cutoff': None if mode == 'current' else config['humpback_threshold'],
         'validation_clips': len(rows), 'grid_runs': len(configs), 'cv_folds': len(partitions),
         'inference_path': 'compact-crop', 'segment_seconds': 3, 'hop_seconds': 2,
         'baseline_validation_whale_macro_f1': float(baseline_whale),
@@ -471,7 +549,7 @@ def tune_model(backend, predictor_class, model, rows, actual, partitions, args, 
         'feature_modes': json.dumps(modes), 'aggregation_config': str(config_path),
     }
     write_json(model_out / 'summary.json', summary)
-    print(f'  Validation whale macro F1: {float(whale):.4f}; config: {config_path}', flush=True)
+    print(f'  {mode} validation whale macro F1: {float(whale):.4f}; config: {config_path}', flush=True)
     return summary
 
 
@@ -498,7 +576,7 @@ def main():
     actual = np.array([[row['Category'] == label for label in LABELS] for row in rows])
     summaries = []
     for model in models:
-        summaries.append(tune_model(backend, predictor, model, rows, actual, partitions, args, np, torch))
+        summaries.extend(tune_model(backend, predictor, model, rows, actual, partitions, args, np, torch))
         rank_metric = 'cv_whale_macro_f1' if partitions else 'selected_validation_whale_macro_f1'
         summaries.sort(key=lambda item: item[rank_metric], reverse=True)
         write_csv(args.output_dir / 'model_tuning_summary.csv', summaries)
